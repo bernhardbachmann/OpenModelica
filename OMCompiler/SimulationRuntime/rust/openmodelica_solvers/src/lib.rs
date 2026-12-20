@@ -71,6 +71,8 @@ pub mod events;
 pub mod fixedstep;
 pub mod fmath;
 pub mod gbode;
+#[cfg(feature = "std")]
+pub mod gbode_rs;
 pub mod klu;
 pub mod omclog;
 pub mod simflags;

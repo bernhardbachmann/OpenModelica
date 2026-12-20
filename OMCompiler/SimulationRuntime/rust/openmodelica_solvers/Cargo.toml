@@ -12,7 +12,7 @@ workspace = "../../../Compiler/OpenModelica.rs"
 
 [features]
 default = ["std"]
-std = ["daskr/std", "sparse"]
+std = ["daskr/std", "sparse", "dep:gbode", "dep:gbode_method", "dep:faer"]
 # rsparse LU for the big gbode Newton matrices (KLU's stand-in, as in the
 # wasm-jit runtime's linear systems). Needs std, so the FMI3 no_std build
 # falls back to the dense LINPACK factorization.
@@ -24,6 +24,12 @@ sundials_extern = []
 vfs = ["std", "dep:openmodelica_wasi"]
 
 [dependencies]
+# The stand-alone GBODE behind `-s=gbode`, see `gbode_rs`; for now from a local
+# clone, by an absolute path, since the build mirrors these sources into the
+# build directory, where a relative path would point nowhere.
+gbode = { path = "/Users/bbachmann/HSBI/Claude/GBODE/GBODE/gbode", optional = true }
+gbode_method = { path = "/Users/bbachmann/HSBI/Claude/GBODE/GBODE/gbode_method", optional = true }
+faer = { version = "0.24.4", default-features = false, features = ["std"], optional = true }
 # LINPACK's `dgefa`/`dgesl` for gbode's Newton matrix.
 daskr = { path = "../daskr", default-features = false }
 # no_std `sqrt`/`pow`/`log` for the solver math; unused under `std`.

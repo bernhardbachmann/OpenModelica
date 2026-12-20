@@ -39,6 +39,8 @@ pub mod linearize;
 pub use openmodelica_arrow_writer::VarTy;
 pub use openmodelica_arrow_writer::units::{BaseUnit, DisplayUnit, UnitDef};
 pub use openmodelica_solvers::{delay, fixedstep, gbode, omclog, simflags, spatial, sysstat};
+#[cfg(feature = "std")]
+pub use openmodelica_solvers::gbode_rs;
 /// `-reconcile*`, which needs a filesystem too.
 #[cfg(feature = "std")]
 pub mod datarecon;

@@ -6050,6 +6050,8 @@ fn check_method(method: &str) -> bool {
         // `optimize()`; `drive` handles it before the integrators, and reports
         // C's "Ipopt is needed but not available." when it was not linked.
         || method == "optimization"
+        // the stand-alone GBODE, see `crate::gbode_rs`
+        || (method == "gbode" && cfg!(feature = "std"))
 }
 
 /// Apply `-s=` and reject an unknown method (C's `readSolverMethod`). The empty
@@ -6084,7 +6086,8 @@ fn choose_solver_method(method: &str, dae_mode: bool, no_states: bool) -> &str {
 }
 
 fn validate_solver_method(method: &str) -> Result<&str> {
-    if method == "gbode" {
+    // with std, `-s=gbode` is the stand-alone GBODE, see `crate::gbode_rs`
+    if method == "gbode" && !cfg!(feature = "std") {
         return Err(crate::simflags::GBODE_DISABLED);
     }
     if crate::simflags::is_gbode_shorthand(method) {
@@ -6138,13 +6141,21 @@ fn resolve_sim_solver_method<'a>(method: &'a str, layout: &SimLayout) -> Result<
     validate_solver_method(method)
 }
 
+/// `-s=gbode`: the stand-alone GBODE where std is there, see
+/// [`crate::gbode_rs`], otherwise the port of the C implementation.
+#[cfg(feature = "std")]
+type GbodeSolver = crate::gbode_rs::Gbode;
+/// `-s=gbode`: the port of the C implementation, without std.
+#[cfg(not(feature = "std"))]
+type GbodeSolver = crate::gbode::Gbode;
+
 /// C allocates the solver before initializing the model, and gbode logs its setup
 /// there, so it is built outside the driver.
 fn alloc_gbode(
     e: &mut dyn SimEngine,
     model: &SimModel,
     method: &str,
-) -> Result<Option<alloc::boxed::Box<crate::gbode::Gbode>>> {
+) -> Result<Option<alloc::boxed::Box<GbodeSolver>>> {
     if method != "gbode" {
         return Ok(None);
     }
@@ -6158,7 +6169,7 @@ fn alloc_gbode(
     let sym = jac_a.is_some_and(|j| j.sym.is_some());
     let adj = jac_a.and_then(|j| j.sym.as_ref()).is_some_and(|s| s.adj.is_some());
     let tol = if model.tolerance > 0.0 { model.tolerance } else { 1e-6 };
-    let gb = crate::gbode::Gbode::new(
+    let gb = GbodeSolver::new(
         layout.n_states as usize,
         tol,
         layout.n_zc as usize,
@@ -8648,7 +8659,7 @@ enum Solver {
     Ida(IdaState),
     /// `-s=gbode`: takes its own steps, locates its own events and interpolates
     /// onto the output grid, so [`SolverCore`] only has to hand it a target.
-    Gbode(alloc::boxed::Box<crate::gbode::Gbode>),
+    Gbode(alloc::boxed::Box<GbodeSolver>),
     /// `-s=euler`: one step per output interval, events located by bisecting the
     /// step afterwards.
     Fixed(crate::fixedstep::FixedStep),
@@ -9739,7 +9750,7 @@ impl SolverCore {
         sim_data: u32,
         t: f64,
         method: &str,
-        gbode: Option<alloc::boxed::Box<crate::gbode::Gbode>>,
+        gbode: Option<alloc::boxed::Box<GbodeSolver>>,
     ) -> Result<Self> {
         let layout = &model.layout;
         let n_states = layout.n_states as usize;
@@ -11617,7 +11628,7 @@ impl EventsDriver {
         model: &SimModel,
         sim_data: u32,
         method: &str,
-        mut gbode: Option<alloc::boxed::Box<crate::gbode::Gbode>>,
+        mut gbode: Option<alloc::boxed::Box<GbodeSolver>>,
     ) -> Result<Self> {
         daskr::auxiliary::xsetf(1); // see `DasslDriver::new`
         let layout = &model.layout;

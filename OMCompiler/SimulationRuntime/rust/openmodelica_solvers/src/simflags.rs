@@ -558,7 +558,8 @@ pub fn check(f: &SimFlags, cap: Capabilities) -> Result<(), String> {
     if f.variable_filter.is_some() && !cap.variable_filter {
         return Err("-variableFilter: this runtime has no regex engine".to_string());
     }
-    if f.solver == Some(Solver::Gbode) {
+    // with std, `-s=gbode` is the stand-alone GBODE, see `crate::gbode_rs`
+    if f.solver == Some(Solver::Gbode) && !cfg!(feature = "std") {
         return Err(GBODE_DISABLED.to_string());
     }
     if f.solver == Some(Solver::GbodeShorthand) {
@@ -1987,7 +1988,6 @@ mod tests {
             ("-nls=experimental-kinsol", "-nls=experimental-kinsol"),
             ("-s=ida", "dassl"),
             ("-s=cvode", "dassl"),
-            ("-s=gbode", "--simCodeTarget=C instead"),
             ("-s=rungekutta", "--simCodeTarget=C instead"),
             ("-s=irksco", "--simCodeTarget=C instead"),
         ] {
@@ -1999,6 +1999,9 @@ mod tests {
         // of another solver then offers it.
         let f = parse(&argv(&["-lss=klu"])).expect("parses");
         assert!(check(&f, Capabilities { klu: true, ..NOTHING }).is_ok());
+        // `-s=gbode` is the stand-alone GBODE where std is there.
+        let f = parse(&argv(&["-s=gbode"])).expect("parses");
+        assert_eq!(check(&f, NOTHING).is_ok(), cfg!(feature = "std"));
         let f = parse(&argv(&["-s=ida"])).expect("parses");
         let e = check(&f, Capabilities { cvode: true, ..NOTHING }).expect_err("must reject");
         assert!(e.contains("`cvode`"), "{e}");
