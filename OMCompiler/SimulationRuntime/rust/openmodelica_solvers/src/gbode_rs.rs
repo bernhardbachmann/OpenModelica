@@ -247,6 +247,8 @@ pub struct Gbode {
     event_left: (f64, Vec<f64>),
     /// The first indicator of the last event.
     root_index: usize,
+    /// `-noEquidistantTimeGrid`: return after each accepted step.
+    no_grid: bool,
 }
 
 impl Gbode {
@@ -313,6 +315,7 @@ impl Gbode {
             integration: None,
             restart: false,
             pending: None,
+            no_grid: crate::simflags::with_flags(|f| f.no_equidistant_grid),
             event_left: (0.0, vec![0.0; n_states]),
             root_index: 0,
         })
@@ -418,7 +421,10 @@ impl Gbode {
     /// states interpolated at `target`, or [`GbStep::Root`] at the first
     /// state event, with the states there; [`Gbode::event_left`] then gives
     /// the left end of its interval. After an event the driver handles it
-    /// and calls [`Gbode::restart`].
+    /// and calls [`Gbode::restart`]. With `-noEquidistantTimeGrid` also
+    /// [`GbStep::Stepped`] after each accepted step before `target`, with
+    /// the states at its end; for the multirate stepper a step of its finest
+    /// active level.
     ///
     /// # Errors
     ///
@@ -469,6 +475,9 @@ impl Gbode {
             integration.stepper.set_stop_time(Some(limit.min(self.stop_time)));
             let advance = integration.locator.step(integration.stepper.as_mut());
             match advance {
+                Ok(Advance::Accepted) if self.no_grid && integration.stepper.t() < target => {
+                    return self.stepped(ode, t, y);
+                }
                 Ok(Advance::Rejected | Advance::Accepted) => {}
                 Ok(Advance::Event(crossing)) => {
                     if crossing.t <= target {
@@ -499,6 +508,22 @@ impl Gbode {
             ode.eval_zc(target, &y[..n], &mut zc)?;
         }
         Ok(GbStep::Reached)
+    }
+
+    /// [`GbStep::Stepped`] with the time and states of the stepper after an
+    /// accepted step, for `-noEquidistantTimeGrid`. The zero-crossing
+    /// functions are evaluated there once more, as in [`Gbode::reached`].
+    fn stepped(&mut self, ode: &mut dyn Ode, t: &mut f64, y: &mut [f64]) -> Result<GbStep> {
+        let n = self.n_states;
+        let integration = self.integration.as_ref().expect("an integration");
+        let at = integration.stepper.t();
+        y[..n].copy_from_slice(integration.stepper.y());
+        *t = at;
+        if self.n_zc > 0 {
+            let mut zc = vec![0.0; self.n_zc];
+            ode.eval_zc(at, &y[..n], &mut zc)?;
+        }
+        Ok(GbStep::Stepped)
     }
 
     /// Returns the state event `crossing`: its time and states into `t`
