@@ -19,7 +19,12 @@
 //! method of each level, level 0 first; a level without one takes the last
 //! one given, and `-gbfm` of C is the method of the finer levels after a
 //! single `-gbm`. The other `-gb*` flags of the C implementation don't
-//! apply. `-tolerance` is the relative and absolute tolerance, the latter
+//! apply.
+//!
+//! The finer levels of the multirate stepper evaluate the equations of
+//! their states only, as C's birate mode: [`Bridge`] selects them on the
+//! graph of the dependencies of the equations, `modelData->dag`, which the
+//! generated code builds, and evaluates the selection. `-tolerance` is the relative and absolute tolerance, the latter
 //! times the nominal value of each state.
 
 use alloc::boxed::Box;
@@ -28,6 +33,7 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::cell::Cell;
+use core::fmt::Write as _;
 
 use faer::reborrow::ReborrowMut;
 use faer::sparse::SparseColMatMut;
@@ -110,6 +116,31 @@ struct Bridge {
     colors: Vec<Vec<usize>>,
     /// The first error of the runtime, which the step returns.
     error: Rc<Cell<Option<&'static str>>>,
+    /// The evaluation of the selected states.
+    selection: Selection,
+}
+
+/// The evaluation of the equations of selected states only, for the finer
+/// levels of the multirate stepper.
+struct Selection {
+    /// Whether the model evaluates a selection, with [`Ode::eval_fast`];
+    /// otherwise all of $f$ is evaluated and the selected states picked.
+    enabled: bool,
+    /// The states selected last in the model, by [`Ode::select_fast_states`].
+    states: Vec<usize>,
+    /// The colouring of the compact pattern of the Jacobian of `states`.
+    colors: Vec<Vec<usize>>,
+    /// The counts, shared with [`Gbode`] for its statistics.
+    counts: Rc<Cell<SelectionCounts>>,
+}
+
+/// The evaluations of $f$ for selected states, for the statistics.
+#[derive(Clone, Copy, Default)]
+struct SelectionCounts {
+    /// The evaluations of $f$ for a selection of the states.
+    evaluations: u64,
+    /// The sum of the numbers of states selected in them.
+    states: u64,
 }
 
 impl Bridge {
@@ -132,6 +163,40 @@ impl Bridge {
             Ok(value) => Ok(value),
             Err(error) => Err(self.fail(error)),
         }
+    }
+
+    /// Selects `selected` in the model, if it isn't the selection already,
+    /// and colours the compact pattern of their Jacobian.
+    fn select(&mut self, selected: &[usize]) -> core::result::Result<(), ModelError> {
+        if self.selection.states != selected {
+            if self.selection.enabled {
+                self.with(|ode| {
+                    ode.select_fast_states(selected);
+                    Ok(())
+                })?;
+            }
+            self.selection.states = selected.to_vec();
+            self.selection.colors = gbode::model::colour(&self.info.jacobian_pattern_selected(selected));
+        }
+        Ok(())
+    }
+
+    /// $f$ with the states `y` into `f`: of the selected states only, if
+    /// the model can, the others left as they were, else all of it.
+    fn eval_selected(&self, t: f64, y: &[f64], f: &mut [f64]) -> core::result::Result<(), ModelError> {
+        let mut counts = self.selection.counts.get();
+        counts.evaluations += 1;
+        counts.states += self.selection.states.len() as u64;
+        self.selection.counts.set(counts);
+        let enabled = self.selection.enabled;
+        self.with(|ode| {
+            ode.note_call();
+            if enabled {
+                ode.eval_fast(t, y, f)
+            } else {
+                ode.eval(t, y, f)
+            }
+        })
     }
 
     /// The error of the runtime as a model error, kept for the step.
@@ -197,6 +262,74 @@ impl ModelFunctions for Bridge {
         })
     }
 
+    /// The equations of the selected states only, C's `gbode_fODE` with
+    /// `evalSelectionFast`.
+    fn rhs_selected(
+        &mut self,
+        dy: &mut [f64],
+        t: f64,
+        y: &[f64],
+        selected: &[usize],
+    ) -> core::result::Result<(), ModelError> {
+        self.select(selected)?;
+        let mut f = vec![0.0; y.len()];
+        self.eval_selected(t, y, &mut f)?;
+        for (dy, &i) in dy.iter_mut().zip(selected) {
+            *dy = f[i];
+        }
+        Ok(())
+    }
+
+    /// Forward differences on the colouring of the compact pattern, with
+    /// the equations of the selected states only, in the context
+    /// `JACOBIAN` of the runtime.
+    fn jac_selected(
+        &mut self,
+        mut jac: SparseColMatMut<'_, usize, f64>,
+        t: f64,
+        y: &[f64],
+        dy: &[f64],
+        selected: &[usize],
+    ) -> core::result::Result<(), ModelError> {
+        self.select(selected)?;
+        let colors = self.selection.colors.clone();
+        let root_eps = f64::EPSILON.sqrt();
+        let nominal = self.info.nominal();
+        let sigma: Vec<f64> = selected
+            .iter()
+            .map(|&j| root_eps * y[j].abs().max(nominal[j]))
+            .collect();
+        let mut shifted = y.to_vec();
+        let mut f = vec![0.0; y.len()];
+        self.with(|ode| {
+            ode.set_context_jacobian();
+            Ok(())
+        })?;
+        let mut result = Ok(());
+        for columns in &colors {
+            for &q in columns {
+                shifted[selected[q]] = y[selected[q]] + sigma[q];
+            }
+            if let Err(error) = self.eval_selected(t, &shifted, &mut f) {
+                result = Err(error);
+                break;
+            }
+            for &q in columns {
+                let rows = jac.symbolic().row_idx_of_col_raw(q).to_vec();
+                let values = jac.rb_mut().val_of_col_mut(q);
+                for (value, p) in values.iter_mut().zip(rows) {
+                    *value = (f[selected[p]] - dy[p]) / sigma[q];
+                }
+                shifted[selected[q]] = y[selected[q]];
+            }
+        }
+        let restored = self.with(|ode| {
+            ode.set_context_algebraic();
+            Ok(())
+        });
+        result.and(restored)
+    }
+
     fn root(&mut self, zc: &mut [f64], t: f64, y: &[f64]) -> core::result::Result<(), ModelError> {
         if zc.is_empty() {
             return Ok(());
@@ -249,14 +382,21 @@ pub struct Gbode {
     root_index: usize,
     /// `-noEquidistantTimeGrid`: return after each accepted step.
     no_grid: bool,
+    /// Whether the model evaluates the equations of selected states only:
+    /// the graph of their dependencies was built.
+    selection: bool,
+    /// The evaluations of $f$ for selected states.
+    selection_counts: Rc<Cell<SelectionCounts>>,
 }
 
 impl Gbode {
     /// The solver for `n_states` states and `n_zc` zero-crossing functions
     /// with the tolerance `tolerance`; the methods from `-gbm`, the levels
-    /// from `-gbratio`. The other
-    /// arguments are those of the port and unused: GBODE takes the
-    /// Jacobian from forward differences on the pattern of the model.
+    /// from `-gbratio`. With levels, `eval_dags` builds the graph of the
+    /// dependencies of the equations, for the evaluation of the selected
+    /// states. The other arguments are those of the port and unused: GBODE
+    /// takes the Jacobian from forward differences on the pattern of the
+    /// model.
     ///
     /// # Errors
     ///
@@ -269,7 +409,7 @@ impl Gbode {
         _jac_colors: usize,
         _sym_jac_available: bool,
         _adj_jac_available: bool,
-        _eval_dags: &mut dyn FnMut(bool) -> Option<bool>,
+        eval_dags: &mut dyn FnMut(bool) -> Option<bool>,
     ) -> core::result::Result<Self, String> {
         let methods = methods_from_flags()?;
         let ratios = ratios_from_flags()?;
@@ -288,6 +428,14 @@ impl Gbode {
                 "Chosen gbode methods: {:?} of the stand-alone GBODE, multirate with -gbratio={:?}",
                 methods,
                 &ratios[..levels]
+            );
+        }
+        let selection = levels > 0 && eval_dags(false) == Some(true);
+        if levels > 0 && !selection {
+            crate::omclog::info(
+                crate::omclog::SOLVER,
+                false,
+                "the model has no graph of its equations: the finer levels evaluate all of f",
             );
         }
         if methods.len() > levels + 1 {
@@ -318,6 +466,8 @@ impl Gbode {
             no_grid: crate::simflags::with_flags(|f| f.no_equidistant_grid),
             event_left: (0.0, vec![0.0; n_states]),
             root_index: 0,
+            selection,
+            selection_counts: Rc::new(Cell::new(SelectionCounts::default())),
         })
     }
 
@@ -350,10 +500,29 @@ impl Gbode {
     }
 
     /// The statistics so far; the stepper keeps counting over the restarts.
+    /// Logs, to `LOG_STATS`, the evaluations of the selected states of the
+    /// multirate stepper.
     pub fn stats(&self) -> GbStats {
         let mut stats = GbStats::default();
         if let Some(integration) = &self.integration {
             add(&mut stats, &integration.stepper.statistics());
+        }
+        let counts = self.selection_counts.get();
+        if counts.evaluations > 0 {
+            let mut message = String::new();
+            let _ = write!(
+                message,
+                "gbode (stand-alone): {} evaluations of f for selected states, on average {:.2} of {}, {}",
+                counts.evaluations,
+                counts.states as f64 / counts.evaluations as f64,
+                self.n_states,
+                if self.selection {
+                    "with the equations of the selected states only"
+                } else {
+                    "with all equations"
+                }
+            );
+            crate::omclog::info(crate::omclog::STATS, false, &message);
         }
         stats
     }
@@ -379,6 +548,12 @@ impl Gbode {
             info,
             colors,
             error: Rc::clone(&self.error),
+            selection: Selection {
+                enabled: self.selection,
+                states: Vec::new(),
+                colors: Vec::new(),
+                counts: Rc::clone(&self.selection_counts),
+            },
         };
         let tol = Tolerances {
             rtol: self.tol,
