@@ -38,6 +38,7 @@ use core::fmt::Write as _;
 use faer::reborrow::ReborrowMut;
 use faer::sparse::SparseColMatMut;
 use gbode::model::{ModelError, ModelFunctions, SystemInfo};
+use gbode::stepper::linear::{LinearSolver, SparseLu};
 use gbode::stepper::{self, Advance, Crossing, EventLocator, MultirateStepper, Stepper, StepperError, Tolerances};
 use gbode_method::{Method, RkMethod};
 
@@ -389,6 +390,33 @@ pub struct Gbode {
     selection_counts: Rc<Cell<SelectionCounts>>,
 }
 
+/// The solver of the linear systems of the Newton iteration of every level:
+/// the sparse LU decomposition on the pattern of the model, or, for a model
+/// without one (`--generateDynamicJacobian=none`), the default of GBODE, a
+/// dense one.
+fn linear_solver(has_pattern: bool) -> Option<Box<dyn LinearSolver>> {
+    has_pattern.then(|| Box::new(SparseLu::new()) as Box<dyn LinearSolver>)
+}
+
+/// Runs faer sequentially while it lives, then as before. The LAPACK backend
+/// of the runtime builds faer with its thread pool, whose synchronisation
+/// costs far more than the small fronts of the sparse decompositions.
+struct Sequential(faer::Par);
+
+impl Sequential {
+    fn new() -> Self {
+        let before = faer::get_global_parallelism();
+        faer::set_global_parallelism(faer::Par::Seq);
+        Sequential(before)
+    }
+}
+
+impl Drop for Sequential {
+    fn drop(&mut self) {
+        faer::set_global_parallelism(self.0);
+    }
+}
+
 impl Gbode {
     /// The solver for `n_states` states and `n_zc` zero-crossing functions
     /// with the tolerance `tolerance`; the methods from `-gbm`, the levels
@@ -543,6 +571,7 @@ impl Gbode {
         // The colouring of the runtime is that of its pattern, without the
         // diagonal, which GBODE adds: colour the pattern GBODE has.
         let colors = gbode::model::colour(&info.jacobian_pattern());
+        let has_pattern = !info.is_dense();
         let bridge = Bridge {
             ode: Rc::clone(&self.ode),
             info,
@@ -560,10 +589,16 @@ impl Gbode {
             atol: self.tol,
         };
         let stepper: core::result::Result<Box<dyn Stepper>, StepperError> = if refinements(&self.ratios) == 0 {
-            stepper::new(bridge, self.methods[0], t, y, tol, stepper::Options::default())
+            let options = stepper::Options {
+                linear_solver: linear_solver(has_pattern),
+                ..stepper::Options::default()
+            };
+            stepper::new(bridge, self.methods[0], t, y, tol, options)
         } else {
-            MultirateStepper::new(bridge, &self.methods, &self.ratios, t, y, tol)
-                .map(|stepper| Box::new(stepper) as Box<dyn Stepper>)
+            MultirateStepper::with_linear_solver(bridge, &self.methods, &self.ratios, t, y, tol, move |_| {
+                linear_solver(has_pattern)
+            })
+            .map(|stepper| Box::new(stepper) as Box<dyn Stepper>)
         };
         let mut stepper = stepper.map_err(|error| self.failure(error))?;
         let max_h0 = (self.step_size > 0.0).then(|| 0.1 * self.step_size);
@@ -611,7 +646,9 @@ impl Gbode {
             unsafe { core::mem::transmute::<*mut (dyn Ode + '_), _>(ode as *mut dyn Ode) };
         self.ode.set(Some(pointer));
         self.error.set(None);
+        let sequential = Sequential::new();
         let result = self.advance(ode, target, limit, t, y);
+        drop(sequential);
         self.ode.set(None);
         result
     }
