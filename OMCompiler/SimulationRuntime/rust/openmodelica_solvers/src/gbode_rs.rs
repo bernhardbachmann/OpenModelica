@@ -18,8 +18,10 @@
 //! with `0` or `1`, GBODE is single rate. `-gbm` then takes a list, the
 //! method of each level, level 0 first; a level without one takes the last
 //! one given, and `-gbfm` of C is the method of the finer levels after a
-//! single `-gbm`. The other `-gb*` flags of the C implementation don't
-//! apply.
+//! single `-gbm`. `-gbcoupled`, which C hasn't, refines the states coupled
+//! to the fast ones too, `MultirateStepper::with_coupled_states`; it needs
+//! the sparsity pattern of the Jacobian. The other `-gb*` flags of the C
+//! implementation don't apply.
 //!
 //! The finer levels of the multirate stepper evaluate the equations of
 //! their states only, as C's birate mode: [`Bridge`] selects them on the
@@ -598,7 +600,15 @@ impl Gbode {
             MultirateStepper::with_linear_solver(bridge, &self.methods, &self.ratios, t, y, tol, move |_| {
                 linear_solver(has_pattern)
             })
-            .map(|stepper| Box::new(stepper) as Box<dyn Stepper>)
+            .map(|stepper| {
+                let coupled = crate::simflags::with_flags(|f| f.gb_toggle("gbcoupled"));
+                let stepper = if coupled {
+                    stepper.with_coupled_states()
+                } else {
+                    stepper
+                };
+                Box::new(stepper) as Box<dyn Stepper>
+            })
         };
         let mut stepper = stepper.map_err(|error| self.failure(error))?;
         let max_h0 = (self.step_size > 0.0).then(|| 0.1 * self.step_size);

@@ -742,6 +742,8 @@ const C_FLAGS: &[(&str, bool)] = &[
     ("gbfint", true),
     ("gbfnls", true),
     ("gbratio", true),
+    // of the stand-alone GBODE only, see gbode_rs.rs
+    ("gbcoupled", false),
     ("rt", true),
     ("s", true),
     ("saveInitialGuess_system", true),
