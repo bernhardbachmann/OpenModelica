@@ -26,8 +26,9 @@
 //! The finer levels of the multirate stepper evaluate the equations of
 //! their states only, as C's birate mode: [`Bridge`] selects them on the
 //! graph of the dependencies of the equations, `modelData->dag`, which the
-//! generated code builds, and evaluates the selection. `-tolerance` is the relative and absolute tolerance, the latter
-//! times the nominal value of each state.
+//! generated code builds, and evaluates the selection. `-tolerance` is the
+//! relative and absolute tolerance, the latter times the nominal value of
+//! each state.
 
 use alloc::boxed::Box;
 use alloc::rc::Rc;
@@ -119,6 +120,9 @@ struct Bridge {
     colors: Vec<Vec<usize>>,
     /// The first error of the runtime, which the step returns.
     error: Rc<Cell<Option<&'static str>>>,
+    /// The evaluations of $f$, of all states or of selected ones, those of
+    /// the forward differences included, shared with [`Gbode`].
+    evaluations: Rc<Cell<u64>>,
     /// The evaluation of the selected states.
     selection: Selection,
 }
@@ -168,6 +172,12 @@ impl Bridge {
         }
     }
 
+    /// Counts an evaluation of $f$, in the runtime too.
+    fn count(&self, ode: &mut dyn Ode) {
+        self.evaluations.set(self.evaluations.get() + 1);
+        ode.note_call();
+    }
+
     /// Selects `selected` in the model, if it isn't the selection already,
     /// and colours the compact pattern of their Jacobian.
     fn select(&mut self, selected: &[usize]) -> core::result::Result<(), ModelError> {
@@ -193,7 +203,7 @@ impl Bridge {
         self.selection.counts.set(counts);
         let enabled = self.selection.enabled;
         self.with(|ode| {
-            ode.note_call();
+            self.count(ode);
             if enabled {
                 ode.eval_fast(t, y, f)
             } else {
@@ -218,7 +228,7 @@ impl ModelFunctions for Bridge {
 
     fn rhs(&mut self, dy: &mut [f64], t: f64, y: &[f64]) -> core::result::Result<(), ModelError> {
         self.with(|ode| {
-            ode.note_call();
+            self.count(ode);
             ode.eval(t, y, dy)
         })
     }
@@ -246,7 +256,7 @@ impl ModelFunctions for Bridge {
                 for &j in columns {
                     shifted[j] = y[j] + sigma[j];
                 }
-                ode.note_call();
+                self.count(ode);
                 if let Err(error) = ode.eval(t, &shifted, &mut f) {
                     result = Err(error);
                     break;
@@ -388,6 +398,8 @@ pub struct Gbode {
     /// Whether the model evaluates the equations of selected states only:
     /// the graph of their dependencies was built.
     selection: bool,
+    /// All evaluations of $f$, see [`Bridge`].
+    evaluations: Rc<Cell<u64>>,
     /// The evaluations of $f$ for selected states.
     selection_counts: Rc<Cell<SelectionCounts>>,
 }
@@ -497,6 +509,7 @@ impl Gbode {
             event_left: (0.0, vec![0.0; n_states]),
             root_index: 0,
             selection,
+            evaluations: Rc::new(Cell::new(0)),
             selection_counts: Rc::new(Cell::new(SelectionCounts::default())),
         })
     }
@@ -530,12 +543,19 @@ impl Gbode {
     }
 
     /// The statistics so far; the stepper keeps counting over the restarts.
+    /// The evaluations of $f$ are all of them, of all states or of selected
+    /// ones, those of the forward differences included.
     /// Logs, to `LOG_STATS`, the evaluations of the selected states of the
     /// multirate stepper.
     pub fn stats(&self) -> GbStats {
         let mut stats = GbStats::default();
         if let Some(integration) = &self.integration {
-            add(&mut stats, &integration.stepper.statistics());
+            let statistics = integration.stepper.statistics();
+            stats.steps = statistics.accepted as u64;
+            stats.calls_ode = self.evaluations.get();
+            stats.calls_jacobian = statistics.jacobians as u64;
+            stats.err_test_failures = statistics.error_test_failures() as u64;
+            stats.convergence_test_failures = statistics.convergence_test_failures() as u64;
         }
         let counts = self.selection_counts.get();
         if counts.evaluations > 0 {
@@ -579,6 +599,7 @@ impl Gbode {
             info,
             colors,
             error: Rc::clone(&self.error),
+            evaluations: Rc::clone(&self.evaluations),
             selection: Selection {
                 enabled: self.selection,
                 states: Vec::new(),
@@ -758,15 +779,4 @@ impl Gbode {
         self.root_index = crossing.indicators.first().copied().unwrap_or(0);
         GbStep::Root(crossing.t)
     }
-}
-
-/// Adds the statistics of GBODE to those of the port's format: the accepted
-/// steps, the evaluations of $f$ by the stepper, the Jacobians, and the
-/// rejections by the error test and the Newton iteration.
-fn add(stats: &mut GbStats, statistics: &gbode::stepper::Statistics) {
-    stats.steps += statistics.accepted as u64;
-    stats.calls_ode += statistics.rhs as u64;
-    stats.calls_jacobian += statistics.jacobians as u64;
-    stats.err_test_failures += statistics.error_test_failures() as u64;
-    stats.convergence_test_failures += statistics.convergence_test_failures() as u64;
 }
